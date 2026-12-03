@@ -113,7 +113,6 @@ class GenesisEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_auth"
 
             except InvalidAuth:
-                await self._api.close()
                 errors["base"] = "invalid_auth"
             except Exception as e:
                 await self._api.close()

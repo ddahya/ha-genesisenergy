@@ -122,7 +122,39 @@ class GenesisEnergyApi:
                     return None
         return None
 
-    async def async_start_login(self) -> str:
+    def _refresh_csrf_from_cookies(self, session: aiohttp.ClientSession, current_csrf: str) -> str:
+        for cookie in session.cookie_jar:
+            if cookie.key == "x-ms-cpim-csrf" and cookie.value:
+                return cookie.value
+        return current_csrf
+
+    def _check_b2c_json_response(self, status_code: int, text: str, step_name: str) -> None:
+        """Raise InvalidAuth or CannotConnect if an Azure AD B2C SelfAsserted response indicates failure."""
+        payload: dict[str, Any] | None = None
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+
+        b2c_status = str(payload.get("status", "")) if payload else ""
+        b2c_message = str(payload.get("message", "")) if payload else ""
+
+        if status_code != 200 or (b2c_status and b2c_status != "200"):
+            combined = f"{b2c_message} {text}".lower()
+            _LOGGER.debug(
+                "B2C %s failed (http=%s, b2c_status=%s, message=%s)",
+                step_name,
+                status_code,
+                b2c_status,
+                b2c_message,
+            )
+            if any(term in combined for term in ("invalid", "incorrect", "password", "not found", "doesn't exist", "does not exist")):
+                raise InvalidAuth(b2c_message or f"Invalid credentials at {step_name}.")
+            raise CannotConnect(b2c_message or f"{step_name} failed (HTTP {status_code}, status {b2c_status}).")
+
+    async def async_start_login(self, send_mfa_code: bool = True) -> str:
         _LOGGER.info("Starting PKCE login flow...")
         await self._close_mfa_session()
         self._code_verifier, code_challenge = _generate_pkce()
@@ -159,23 +191,25 @@ class GenesisEnergyApi:
             url_s2 = f"{self._url_token_base}/{self._p}/SelfAsserted?tx={tid}&p={self._p}"
             h2 = {**base_headers, "X-CSRF-TOKEN": csrf, "X-Requested-With": "XMLHttpRequest"}
             async with session.post(url_s2, headers=h2, data={"request_type": "RESPONSE", "email": self._email}) as r2:
-                r2.raise_for_status()
+                s2_text = await r2.text()
+                self._check_b2c_json_response(r2.status, s2_text, "email step")
 
             url_s3 = f"{self._url_token_base}/{self._p}/api/SelfAsserted/confirmed"
             async with session.get(url_s3, params={"csrf_token": csrf, "tx": tid, "p": self._p}, headers={**base_headers, "Referer": url_s2}) as r3:
+                txt_s3 = await r3.text()
                 r3.raise_for_status()
-                for cookie in session.cookie_jar:
-                    if cookie.key == "x-ms-cpim-csrf":
-                        csrf = cookie.value
+                sjson3 = self._get_setting_json(txt_s3)
+                if sjson3 and sjson3.get("csrf"):
+                    csrf = sjson3["csrf"]
+                if sjson3 and sjson3.get("transId"):
+                    tid = sjson3["transId"]
+                csrf = self._refresh_csrf_from_cookies(session, csrf)
 
             url_s4 = f"{self._url_token_base}/{self._p}/SelfAsserted?tx={tid}&p={self._p}"
             h4 = {**base_headers, "X-CSRF-TOKEN": csrf, "X-Requested-With": "XMLHttpRequest"}
             async with session.post(url_s4, headers=h4, data={"request_type": "RESPONSE", "signInName": self._email, "password": self._password}) as r4:
-                if r4.status != 200:
-                    s4_text = await r4.text()
-                    if "invalid" in s4_text.lower():
-                        raise InvalidAuth("Invalid username or password.")
-                    r4.raise_for_status()
+                s4_text = await r4.text()
+                self._check_b2c_json_response(r4.status, s4_text, "password step")
 
             url_s5 = f"{self._url_token_base}/{self._p}/api/CombinedSigninAndSignup/confirmed"
             async with session.get(url_s5, params={"rememberMe": "false", "csrf_token": csrf, "tx": tid, "p": self._p}, headers=base_headers, allow_redirects=False) as r5:
@@ -187,9 +221,7 @@ class GenesisEnergyApi:
                     csrf = sjson5["csrf"]
                 if sjson5 and sjson5.get("transId"):
                     tid = sjson5["transId"]
-                for cookie in session.cookie_jar:
-                    if cookie.key == "x-ms-cpim-csrf":
-                        csrf = cookie.value
+                csrf = self._refresh_csrf_from_cookies(session, csrf)
 
             if "code=" in loc:
                 auth_code = parse_qs(loc.split("?", 1)[1])["code"][0]
@@ -197,23 +229,70 @@ class GenesisEnergyApi:
                 await self._exchange_code_for_tokens(auth_code)
                 return "SUCCESS"
 
-            url_step14 = f"{self._url_token_base}/{self._p}/api/SelfAsserted/confirmed"
-            async with session.get(url_step14, params={"csrf_token": csrf, "tx": tid, "p": self._p}, headers={**base_headers, "Referer": url_s4}) as r14:
-                txt_14 = await r14.text()
-                sjson14 = self._get_setting_json(txt_14)
-                if sjson14 and sjson14.get("csrf"):
-                    csrf = sjson14["csrf"]
-                if sjson14 and sjson14.get("transId"):
-                    tid = sjson14["transId"]
-                for cookie in session.cookie_jar:
-                    if cookie.key == "x-ms-cpim-csrf":
-                        csrf = cookie.value
+            # When MFA is required, CombinedSigninAndSignup/confirmed (r5) returns the
+            # mfa-code.html SelfAsserted page containing emailVerificationControl.
+            mfa_referer = f"{url_s5}?rememberMe=false&csrf_token={csrf}&tx={tid}&p={self._p}"
+            url_self_asserted_confirmed = f"{self._url_token_base}/{self._p}/api/SelfAsserted/confirmed"
+
+            if "emailVerificationControl" not in txt_s5:
+                _LOGGER.debug(
+                    "MFA page not directly in r5 (status=%s, has_settings=%s); checking SelfAsserted/confirmed",
+                    r5.status,
+                    bool(sjson5),
+                )
+                async with session.get(
+                    url_self_asserted_confirmed,
+                    params={"csrf_token": csrf, "tx": tid, "p": self._p},
+                    headers={**base_headers, "Referer": url_s4},
+                    allow_redirects=False,
+                ) as r14:
+                    loc14 = r14.headers.get("Location", "")
+                    if "code=" in loc14:
+                        auth_code = parse_qs(loc14.split("?", 1)[1])["code"][0]
+                        await session.close()
+                        await self._exchange_code_for_tokens(auth_code)
+                        return "SUCCESS"
+                    txt_14 = await r14.text()
+                    sjson14 = self._get_setting_json(txt_14)
+                    if sjson14 and sjson14.get("csrf"):
+                        csrf = sjson14["csrf"]
+                    if sjson14 and sjson14.get("transId"):
+                        tid = sjson14["transId"]
+                    csrf = self._refresh_csrf_from_cookies(session, csrf)
+                    mfa_referer = f"{url_self_asserted_confirmed}?csrf_token={csrf}&tx={tid}&p={self._p}"
+
+            if not send_mfa_code:
+                _LOGGER.debug("MFA required during background refresh; skipping SendCode and triggering reauth.")
+                await session.close()
+                return "MFA_REQUIRED"
+
+            # Explicitly trigger Azure AD B2C DisplayControlAction SendCode so Genesis emails the 6-digit code
+            h_mfa = {
+                "User-Agent": BROWSER_USER_AGENT,
+                "X-CSRF-TOKEN": csrf,
+                "Origin": "https://auth.genesisenergy.co.nz",
+                "Referer": mfa_referer,
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+            }
+            url_send = (
+                f"{self._url_token_base}/{self._p}/SelfAsserted/"
+                f"DisplayControlAction/vbeta/emailVerificationControl/SendCode?tx={tid}&p={self._p}"
+            )
+            _LOGGER.debug("Triggering MFA SendCode for %s", self._email)
+            async with session.post(url_send, headers=h_mfa, data={"readOnlyEmail": self._email}) as r_send:
+                send_text = await r_send.text()
+                _LOGGER.debug("MFA SendCode response: HTTP %s - %s", r_send.status, send_text[:300])
+                self._check_b2c_json_response(r_send.status, send_text, "MFA SendCode")
+                csrf = self._refresh_csrf_from_cookies(session, csrf)
 
             self._mfa_context = {
                 "tid": tid,
                 "csrf": csrf,
                 "session": session,
-                "url_step14": url_step14,
+                "mfa_referer": mfa_referer,
+                "url_self_asserted_confirmed": url_self_asserted_confirmed,
                 "url_s5": url_s5,
             }
             return "MFA_REQUIRED"
@@ -233,33 +312,85 @@ class GenesisEnergyApi:
         tid = self._mfa_context["tid"]
         csrf = self._mfa_context["csrf"]
         session: aiohttp.ClientSession = self._mfa_context["session"]
-        url_step14 = self._mfa_context["url_step14"]
+        mfa_referer = self._mfa_context["mfa_referer"]
+        url_self_asserted_confirmed = self._mfa_context["url_self_asserted_confirmed"]
         url_s5 = self._mfa_context["url_s5"]
 
-        h_send = {
-            "User-Agent": BROWSER_USER_AGENT,
-            "X-CSRF-TOKEN": csrf,
-            "Origin": "https://auth.genesisenergy.co.nz",
-            "Referer": f"{url_step14}?csrf_token={csrf}&tx={tid}&p={self._p}",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-        }
+        def _make_mfa_headers(current_csrf: str) -> dict[str, str]:
+            return {
+                "User-Agent": BROWSER_USER_AGENT,
+                "X-CSRF-TOKEN": current_csrf,
+                "Origin": "https://auth.genesisenergy.co.nz",
+                "Referer": mfa_referer,
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+            }
 
+        close_session = True
         try:
-            url_verify = f"{self._url_token_base}/{self._p}/SelfAsserted/DisplayControlAction/vbeta/emailVerificationControl/VerifyCode?tx={tid}&p={self._p}"
-            async with session.post(url_verify, headers=h_send, data={"readOnlyEmail": self._email, "verificationCode": verification_code}) as r_ver:
+            url_verify = (
+                f"{self._url_token_base}/{self._p}/SelfAsserted/"
+                f"DisplayControlAction/vbeta/emailVerificationControl/VerifyCode?tx={tid}&p={self._p}"
+            )
+            async with session.post(
+                url_verify,
+                headers=_make_mfa_headers(csrf),
+                data={"readOnlyEmail": self._email, "verificationCode": verification_code},
+            ) as r_ver:
                 ver_text = await r_ver.text()
-                if r_ver.status != 200 or '"status":"200"' not in ver_text:
+                _LOGGER.debug("MFA VerifyCode response: HTTP %s - %s", r_ver.status, ver_text[:300])
+                csrf = self._refresh_csrf_from_cookies(session, csrf)
+                self._mfa_context["csrf"] = csrf
+                if r_ver.status != 200 or '"status":"200"' not in ver_text.replace(" ", ""):
+                    # Keep the MFA session open so the user can retry entering the code
+                    close_session = False
                     raise InvalidAuth("Invalid verification code.")
 
             url_form = f"{self._url_token_base}/{self._p}/SelfAsserted?tx={tid}&p={self._p}"
-            async with session.post(url_form, headers=h_send, data={"readOnlyEmail": self._email, "verificationCode": verification_code, "request_type": "RESPONSE"}) as r_form:
-                if r_form.status != 200:
-                    raise CannotConnect("MFA form confirmation failed.")
+            async with session.post(
+                url_form,
+                headers=_make_mfa_headers(csrf),
+                data={
+                    "readOnlyEmail": self._email,
+                    "verificationCode": verification_code,
+                    "request_type": "RESPONSE",
+                },
+            ) as r_form:
+                form_text = await r_form.text()
+                _LOGGER.debug("MFA SelfAsserted response: HTTP %s - %s", r_form.status, form_text[:300])
+                self._check_b2c_json_response(r_form.status, form_text, "MFA form confirmation")
+                csrf = self._refresh_csrf_from_cookies(session, csrf)
 
-            async with session.get(url_s5, params={"rememberMe": "false", "csrf_token": csrf, "tx": tid, "p": self._p}, headers={"User-Agent": BROWSER_USER_AGENT}, allow_redirects=False) as r_final:
+            # Confirm the SelfAsserted MFA step to obtain the authorization code redirect
+            final_loc = ""
+            async with session.get(
+                url_self_asserted_confirmed,
+                params={"csrf_token": csrf, "tx": tid, "p": self._p},
+                headers={"User-Agent": BROWSER_USER_AGENT, "Referer": mfa_referer},
+                allow_redirects=False,
+            ) as r_final:
                 final_loc = r_final.headers.get("Location", "")
+                _LOGGER.debug(
+                    "MFA SelfAsserted/confirmed response: HTTP %s, has_code=%s",
+                    r_final.status,
+                    "code=" in final_loc,
+                )
+
+            if "code=" not in final_loc:
+                # Fallback to CombinedSigninAndSignup/confirmed if policy routes through it
+                async with session.get(
+                    url_s5,
+                    params={"rememberMe": "false", "csrf_token": csrf, "tx": tid, "p": self._p},
+                    headers={"User-Agent": BROWSER_USER_AGENT, "Referer": mfa_referer},
+                    allow_redirects=False,
+                ) as r_fallback:
+                    final_loc = r_fallback.headers.get("Location", "")
+                    _LOGGER.debug(
+                        "MFA CombinedSigninAndSignup/confirmed fallback: HTTP %s, has_code=%s",
+                        r_fallback.status,
+                        "code=" in final_loc,
+                    )
 
             if "code=" not in final_loc:
                 raise CannotConnect("Failed to parse code from redirect.")
@@ -269,7 +400,8 @@ class GenesisEnergyApi:
             return True
 
         finally:
-            await self._close_mfa_session()
+            if close_session:
+                await self._close_mfa_session()
 
     async def _exchange_code_for_tokens(self, auth_code: str) -> None:
         url_token = f"{self._url_token_base}/{self._p}/oauth2/v2.0/token"
@@ -355,7 +487,7 @@ class GenesisEnergyApi:
                     return
 
             try:
-                res = await self.async_start_login()
+                res = await self.async_start_login(send_mfa_code=False)
                 if res != "SUCCESS":
                     self._auth_failed = True
                     raise InvalidAuth("Login re-authentication required.")
