@@ -8,7 +8,7 @@ from datetime import timedelta, datetime
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 import homeassistant.helpers.config_validation as cv
 from homeassistant.components.persistent_notification import async_create
 from homeassistant.components.http import StaticPathConfig
@@ -248,6 +248,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     try:
         await coordinator.async_config_entry_first_refresh()
+    except ConfigEntryAuthFailed:
+        # Re-raise so Home Assistant starts the re-auth flow. The generic
+        # handler below would turn it into ConfigEntryNotReady and retry forever.
+        LOGGER.error("Genesis Energy login expired for %s. Re-authentication required.", entry.title)
+        raise
     except ConfigEntryNotReady:
         LOGGER.error("Initial data fetch failed for %s. Retrying setup.", entry.title)
         raise
